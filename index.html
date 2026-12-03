@@ -1002,20 +1002,36 @@ async function loadData(){
   _cache = null;
 }
 
+const ESPN_ALT = qs.get('espn') ? [] : ['https://site.web.api.espn.com/apis/site/v2/sports/basketball/nba'];
+async function espnJSON(path){
+  let lastErr;
+  for(const base of [ESPN, ...ESPN_ALT]){
+    try{ const r = await fetch(`${base}${path}`, { cache:'no-store' }); if(!r.ok) throw new Error('HTTP ' + r.status); return await r.json(); }
+    catch(e){ lastErr = e; }
+  }
+  throw lastErr;
+}
 async function loadLive(date){
   const d = date.replaceAll('-','');
   $('liveNote').textContent = 'Consultando ESPN…';
+  let why = '';
   try{
-    const r = await fetch(`${ESPN}/scoreboard?dates=${d}&limit=50`);
-    if(!r.ok) throw new Error(r.status);
-    const j = await r.json();
-    S.live = parseScoreboard(j, date);
+    const j = await espnJSON(`/scoreboard?dates=${d}&limit=50`);
+    try{ S.live = parseScoreboard(j, date); } catch(e){ why = 'ESPN respondió pero cambió el formato: ' + (e.message || e); throw e; }
     S.liveOk = true;
     $('liveNote').textContent = `En vivo de ESPN · ${new Date().toLocaleTimeString('es-MX',{timeStyle:'short'})}`;
   }catch(e){
     S.liveOk = false;
-    S.live = S.slateFile.filter(x=>x.date===date).map(x=>({ id:x.id, date, start:x.start, type:x.type, state:'pre', detail:'', h:{t:norm(x.h),st:{}}, a:{t:norm(x.a),st:{}}, mk:x.mk||null }));
-    $('liveNote').textContent = S.live.length ? 'Sin conexión a ESPN: mostrando calendario guardado.' : 'Sin conexión a ESPN y sin calendario guardado para esta fecha.';
+    if(!why) why = /HTTP/.test(e?.message || '') ? `ESPN respondió ${e.message}` : `el navegador no pudo conectarse a ESPN (${e?.name || 'error'}: ${e?.message || e})`;
+    // Fechas anteriores: se arman con los partidos que ya guardó el recolector
+    const db = seasonGames().filter(g => g.date===date && g.h?.pts!=null);
+    if(db.length){
+      S.live = db.map(g => ({ id:g.id, date, start:g.start || null, type:g.type, state:'post', detail:'Final', h:{ t:norm(g.h.t), st:{ points:g.h.pts }, q:[] }, a:{ t:norm(g.a.t), st:{ points:g.a.pts }, q:[] }, mk:g.mk || null }));
+      $('liveNote').textContent = `Sin conexión a ESPN (${why}). Mostrando los resultados guardados de esta fecha.`;
+    } else {
+      S.live = S.slateFile.filter(x=>x.date===date).map(x=>({ id:x.id, date, start:x.start, type:x.type, state:'pre', detail:'', h:{t:norm(x.h),st:{}}, a:{t:norm(x.a),st:{}}, mk:x.mk||null }));
+      $('liveNote').textContent = (S.live.length ? 'Sin conexión a ESPN: mostrando calendario guardado.' : 'Sin conexión a ESPN y sin calendario guardado para esta fecha.') + ` Motivo: ${why}.`;
+    }
   }
 }
 // Marcadores finales de días anteriores que el recolector todavía no guarda (para calificar picks pendientes)
@@ -1025,14 +1041,16 @@ async function ensurePastFinals(){
     .map(p => p.date))].filter(d => !S.past[d] || (Date.now() - S.past[d].ts > 10*60e3 && (!S.past[d].list.length || S.past[d].list.some(x => x.state!=='post'))));
   if(!need.length) return false;
   await Promise.all(need.slice(-7).map(async d => {
-    try{ const r = await fetch(`${ESPN}/scoreboard?dates=${d.replaceAll('-','')}&limit=50`); if(!r.ok) throw 0;
-      S.past[d] = { ts:Date.now(), list: parseScoreboard(await r.json(), d) }; }
+    try{ S.past[d] = { ts:Date.now(), list: parseScoreboard(await espnJSON(`/scoreboard?dates=${d.replaceAll('-','')}&limit=50`), d) }; }
     catch{ S.past[d] = { ts:Date.now(), list:[] }; } }));
   return true;
 }
 function parseScoreboard(j, date){
-    return (j.events||[]).map(ev => {
+    return (j.events||[]).map(ev => { try{ return parseEvent(ev, date); } catch(e){ console.warn('ESPN evento omitido', ev?.id, e); return null; } }).filter(Boolean);
+}
+function parseEvent(ev, date){ {
       const comp = ev.competitions[0];
+      if(!comp?.competitors?.find(x=>x.homeAway==='home')?.team?.abbreviation || !comp.competitors.find(x=>x.homeAway==='away')?.team?.abbreviation) return null;
       const side = ha => {
         const c = comp.competitors.find(x=>x.homeAway===ha);
         const st = {}; (c.statistics||[]).forEach(s=>st[s.name]=Number(s.displayValue));
@@ -1059,8 +1077,7 @@ function parseScoreboard(j, date){
         o: od.overOdds ?? od.total?.over?.close?.odds ?? null, u: od.underOdds ?? od.total?.under?.close?.odds ?? null } : null;
       return { id:ev.id, date, start:ev.date, type:ev.season?.type, state:ev.status?.type?.state, detail:ev.status?.type?.shortDetail,
         period:ev.status?.period, clock:ev.status?.displayClock, h:side('home'), a:side('away'), mk };
-    });
-}
+} }
 
 // ---------- proyección en vivo ----------
 // Minutos jugados según periodo y reloj de ESPN (cuartos de 12', tiempos extra de 5')
@@ -2712,7 +2729,7 @@ S.sched = {};
 async function teamSchedule(t){
   const c = S.sched[t]; if(c && Date.now() - c.ts < 3*3600e3) return c.list;
   try{
-    const j = await fetch(`${ESPN}/teams/${t.toLowerCase()}/schedule`).then(r => { if(!r.ok) throw 0; return r.json(); });
+    const j = await espnJSON(`/teams/${t.toLowerCase()}/schedule`);
     const list = (j.events || []).map(ev => { const cp = ev.competitions?.[0] || {}, cs = cp.competitors || [];
       const H = cs.find(x => x.homeAway==='home'), A = cs.find(x => x.homeAway==='away'); if(!H || !A) return null;
       const st = cp.status?.type?.state || ev.status?.type?.state || '';
@@ -3209,7 +3226,7 @@ function rosterRotation(PL, team, asOf){
 // Resumen en vivo de ESPN (lesiones + box score por jugador)
 async function fetchSummary(id){
   try{
-    const j = await fetch(`${ESPN}/summary?event=${id}`).then(r=>{ if(!r.ok) throw 0; return r.json(); });
+    const j = await espnJSON(`/summary?event=${id}`);
     const inj = {}, box = {};
     for(const t of j.injuries||[]){ const ab = norm(t.team?.abbreviation||''); inj[ab] = {};
       for(const i of t.injuries||[]){ const a=i.athlete||{}; if(a.id){ inj[ab][a.id] = i.status || ''; if(S.ath && !S.ath[a.id]) S.ath[a.id]=[a.displayName,a.shortName,a.position?.abbreviation||'','']; } } }
